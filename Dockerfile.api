@@ -1,0 +1,94 @@
+# =============================================================================
+# Dockerfile.api — ST-AQF FastAPI Backend
+# =============================================================================
+# Multi-stage build:
+#   Stage 1 (builder)  — install Python deps into a venv to keep the final
+#                         image lean and avoid build tools leaking into prod.
+#   Stage 2 (runtime)  — copy only the venv + application code.
+#
+# Build:
+#   docker build -f Dockerfile.api -t st-aqf-api .
+#
+# The model artefacts (*.keras, *.pkl) are NOT baked into the image.
+# They are mounted at runtime via docker-compose volume so a retrained model
+# can be hot-swapped without rebuilding the image.
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Stage 1 — Builder
+# ---------------------------------------------------------------------------
+FROM python:3.11-slim AS builder
+
+# Prevent Python from writing .pyc files and buffering stdout/stderr.
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /build
+
+# Install build dependencies needed by some wheels (h3, scikit-learn).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        gcc \
+        g++ \
+        libgeos-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy requirements first to leverage Docker layer caching.
+# Rebuilding the image after a code change won't reinstall packages unless
+# requirements.txt itself changes.
+COPY requirements.txt .
+
+# Install into an isolated virtual environment inside the build stage.
+RUN python -m venv /opt/venv && \
+    /opt/venv/bin/pip install --upgrade pip && \
+    /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
+
+# ---------------------------------------------------------------------------
+# Stage 2 — Runtime
+# ---------------------------------------------------------------------------
+FROM python:3.11-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    # Tell Python to use the venv we built in stage 1.
+    PATH="/opt/venv/bin:$PATH" \
+    # FastAPI / uvicorn config via environment (overridable in docker-compose).
+    API_HOST="0.0.0.0" \
+    API_PORT="8000" \
+    API_WORKERS="1"
+
+# Runtime-only system libraries (no build tools).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libgeos-c1v5 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy venv from builder.
+COPY --from=builder /opt/venv /opt/venv
+
+WORKDIR /app
+
+# Copy application source — respect .dockerignore to exclude data/ and models/.
+COPY src/ ./src/
+
+# The models/ directory is intentionally NOT copied here.
+# It is mounted as a read-only volume at runtime (see docker-compose.yml):
+#   models/st_aqf_varanasi.keras
+#   models/scalers/varanasi_scaler.pkl
+#   models/scalers/varanasi_h3_mapping.pkl
+
+# Create a non-root user for security.
+RUN useradd --create-home --shell /bin/bash appuser && \
+    chown -R appuser:appuser /app
+USER appuser
+
+EXPOSE 8000
+
+# Healthcheck — polls /health every 30 s; marks container unhealthy after
+# 3 consecutive failures (90 s window), giving the model time to load.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=90s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+
+CMD uvicorn src.api.main:app \
+        --host $API_HOST \
+        --port $API_PORT \
+        --workers $API_WORKERS \
+        --log-level info
